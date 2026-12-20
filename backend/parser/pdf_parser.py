@@ -326,19 +326,16 @@ def _resolve_times(
     return None, None
 
 
-def _is_teacher_continuation_row(
-    row: list[str | None],
-    segments: list[RowSegment],
-) -> bool:
-    if (row[1] or '').strip():
-        return False
+def _teacher_continuation_text(segments: list[RowSegment]) -> str | None:
     non_empty = [seg for seg in segments if seg.content]
     if len(non_empty) != 1:
-        return False
+        return None
     text = non_empty[0].content
     if LESSON_TYPE_PATTERN.search(text):
-        return False
-    return bool(TEACHER_PREFIX_PATTERN.match(text))
+        return None
+    if not TEACHER_PREFIX_PATTERN.match(text):
+        return None
+    return text
 
 
 def _parity_for_single_date(
@@ -353,6 +350,50 @@ def _parity_for_single_date(
     if result.status == 'even':
         return 'even'
     return 'both'
+
+
+WEEKDAY_NAMES = {index: name for name, index in WEEKDAYS}
+
+
+def _same_day_context(left: DayContext, right: DayContext) -> bool:
+    if left.weekday_index != right.weekday_index:
+        return False
+    if left.odd_date is not None and right.odd_date is not None:
+        if left.odd_date != right.odd_date:
+            return False
+    if left.even_date is not None and right.even_date is not None:
+        if left.even_date != right.even_date:
+            return False
+    return True
+
+
+def _merge_day_context(left: DayContext, right: DayContext) -> DayContext:
+    return DayContext(
+        day_of_week=left.day_of_week,
+        weekday_index=left.weekday_index,
+        odd_date=left.odd_date if left.odd_date is not None else right.odd_date,
+        even_date=left.even_date if left.even_date is not None else right.even_date,
+        is_single_date=left.is_single_date and right.is_single_date,
+    )
+
+
+def _next_day_context(day: DayContext) -> DayContext:
+    if day.weekday_index == 6:
+        next_index = 1
+        delta = timedelta(days=9)
+    elif day.weekday_index == 7:
+        next_index = 1
+        delta = timedelta(days=1)
+    else:
+        next_index = day.weekday_index + 1
+        delta = timedelta(days=1)
+    return DayContext(
+        day_of_week=WEEKDAY_NAMES[next_index],
+        weekday_index=next_index,
+        odd_date=day.odd_date + delta if day.odd_date is not None else None,
+        even_date=day.even_date + delta if day.even_date is not None else None,
+        is_single_date=day.is_single_date,
+    )
 
 
 def parse_schedule_pdf(
@@ -450,6 +491,25 @@ def parse_schedule_pdf(
                     )
             pending_timeless_pair = []
 
+        def apply_day_header(parsed_day: DayContext) -> None:
+            nonlocal current_day, current_slot, slot_subrow_index
+            if current_day is not None and _same_day_context(current_day, parsed_day):
+                current_day = _merge_day_context(current_day, parsed_day)
+                return
+            flush_timeless_slot()
+            current_day = parsed_day
+            current_slot = None
+            slot_subrow_index = 0
+
+        def infer_next_day() -> None:
+            nonlocal current_day, current_slot, slot_subrow_index
+            if current_day is None or current_day.is_single_date:
+                return
+            flush_timeless_slot()
+            current_day = _next_day_context(current_day)
+            current_slot = None
+            slot_subrow_index = 0
+
         for page_index in range(len(document)):
             page = document.load_page(page_index)
             finder = page.find_tables()
@@ -466,41 +526,114 @@ def parse_schedule_pdf(
                     )
                     segments = _extract_row_segments(row, cell_bboxes, content_x0, table_x1)
 
-                    if (
-                        row_index <= 2
-                        and lessons
-                        and _is_teacher_continuation_row(row, segments)
-                    ):
-                        cont_text = next(seg.content for seg in segments if seg.content)
-                        last_lesson = lessons[-1]
-                        if last_lesson.teacher is None:
-                            lessons[-1] = last_lesson.model_copy(update={'teacher': cont_text})
-                        day_cell_top = row[0] if len(row) > 0 else None
-                        if day_cell_top and day_cell_top.strip():
-                            parsed_day_top = parse_day_header(day_cell_top)
-                            if parsed_day_top is not None:
-                                flush_timeless_slot()
-                                current_day = parsed_day_top
-                                current_slot = None
-                                slot_subrow_index = 0
-                        continue
+                    if row_index <= 2 and lessons:
+                        cont_text = _teacher_continuation_text(segments)
+                        if cont_text is not None:
+                            day_cell_top = row[0] if len(row) > 0 else None
+                            parsed_day_top = (
+                                parse_day_header(day_cell_top)
+                                if day_cell_top and day_cell_top.strip()
+                                else None
+                            )
+                            slot_cell_top = row[1] if len(row) > 1 else None
+                            parsed_slot_top = (
+                                parse_slot_header(slot_cell_top, bell_slots)
+                                if slot_cell_top is not None and slot_cell_top.strip()
+                                else None
+                            )
+                            last_lesson = lessons[-1]
+                            if parsed_slot_top is not None:
+                                if parsed_day_top is not None:
+                                    apply_day_header(parsed_day_top)
+                                can_relocate = (
+                                    current_day is not None
+                                    and last_lesson.teacher is None
+                                    and '*' not in last_lesson.raw_cell_text
+                                    and not (
+                                        current_day.odd_date is None
+                                        and current_day.even_date is None
+                                    )
+                                    and parsed_slot_top.pair_number is not None
+                                    and 1 <= parsed_slot_top.pair_number <= 7
+                                )
+                                if can_relocate and current_day is not None:
+                                    if current_day.is_single_date:
+                                        lesson_parity: WeekParity = _parity_for_single_date(
+                                            current_day.odd_date,
+                                            week_intervals,
+                                        )
+                                        lesson_date = current_day.odd_date
+                                    else:
+                                        lesson_parity = 'odd'
+                                        lesson_date = current_day.odd_date
+                                    start_time, end_time = _resolve_times(
+                                        parsed_slot_top,
+                                        bell_slots,
+                                    )
+                                    lessons[-1] = last_lesson.model_copy(
+                                        update={
+                                            'day_of_week': current_day.day_of_week,
+                                            'weekday_index': current_day.weekday_index,
+                                            'lesson_date': lesson_date,
+                                            'week_parity': lesson_parity,
+                                            'pair_number': parsed_slot_top.pair_number,
+                                            'start_time': start_time,
+                                            'end_time': end_time,
+                                            'teacher': cont_text,
+                                            'raw_cell_text': (
+                                                f'{last_lesson.raw_cell_text}\n{cont_text}'
+                                            ),
+                                        }
+                                    )
+                                    current_slot = parsed_slot_top
+                                    slot_subrow_index = 0
+                                    continue
+                            else:
+                                if last_lesson.teacher is None:
+                                    lessons[-1] = last_lesson.model_copy(
+                                        update={'teacher': cont_text}
+                                    )
+                                if parsed_day_top is not None:
+                                    apply_day_header(parsed_day_top)
+                                continue
 
                     day_cell = row[0] if len(row) > 0 else None
                     slot_cell = row[1] if len(row) > 1 else None
-
+                    parsed_day: DayContext | None = None
                     if day_cell and day_cell.strip():
                         parsed_day = parse_day_header(day_cell)
                         if parsed_day is not None:
-                            flush_timeless_slot()
-                            current_day = parsed_day
-                            current_slot = None
-                            slot_subrow_index = 0
+                            apply_day_header(parsed_day)
+
+                    parsed_slot = (
+                        parse_slot_header(slot_cell, bell_slots)
+                        if slot_cell is not None and slot_cell.strip()
+                        else None
+                    )
+                    if (
+                        parsed_slot is not None
+                        and parsed_day is None
+                        and current_day is not None
+                        and current_slot is not None
+                        and not current_day.is_single_date
+                        and parsed_slot.pair_number is not None
+                        and current_slot.pair_number is not None
+                        and parsed_slot.pair_number < current_slot.pair_number
+                    ):
+                        infer_next_day()
 
                     if slot_cell is not None and slot_cell.strip():
-                        flush_timeless_slot()
-                        parsed_slot = parse_slot_header(slot_cell, bell_slots)
-                        current_slot = parsed_slot
-                        slot_subrow_index = 0
+                        if (
+                            current_slot is not None
+                            and parsed_slot is not None
+                            and parsed_slot.pair_number is not None
+                            and parsed_slot.pair_number == current_slot.pair_number
+                        ):
+                            slot_subrow_index += 1
+                        else:
+                            flush_timeless_slot()
+                            current_slot = parsed_slot
+                            slot_subrow_index = 0
                     elif slot_cell is None and current_slot is not None:
                         slot_subrow_index += 1
                     elif not any(seg.content for seg in segments):
